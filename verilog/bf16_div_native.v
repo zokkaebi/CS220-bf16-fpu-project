@@ -223,43 +223,23 @@ module bf16_div_pipeline (
     reg [21:0] meta1, meta2, meta3;
     reg signed [11:0] e1, e2, e3;
     reg [7:0] d1, d2, rem1, rem2, rem3;
-    reg [7:0] q2;
+    reg [3:0] q2;
     reg [15:0] q3;
 
-    // One restoring step: double the remainder, compare and conditionally
-    // subtract the divisor. For finite nonzero operands, remainder < divisor.
-    // Eight steps are unrolled in stage 2; seven in stage 3.
-    function [15:0] divide8;
-        input [7:0] rem_in, divisor;
-        reg [7:0] rem_work, bits;
-        reg [8:0] doubled;
-        integer j;
-        begin
-            rem_work = rem_in;
-            bits = 0;
-            for (j = 7; j >= 0; j = j - 1) begin
-                doubled = {rem_work, 1'b0};
-                if (doubled >= {1'b0, divisor}) begin
-                    rem_work = doubled - {1'b0, divisor};
-                    bits[j] = 1;
-                end else begin
-                    rem_work = doubled[7:0];
-                end
-            end
-            divide8 = {bits, rem_work};
-        end
-    endfunction
-
-    function [14:0] divide7;
+    // BF16 needs seven fraction bits and one guard bit after the leading 1.
+    // The exact remainder after eight fractional steps represents all lower
+    // quotient bits for sticky rounding, including subnormal results.
+    // Split the eight steps into two four-step combinational stages.
+    function [11:0] divide4;
         input [7:0] rem_in, divisor;
         reg [7:0] rem_work;
-        reg [6:0] bits;
+        reg [3:0] bits;
         reg [8:0] doubled;
         integer j;
         begin
             rem_work = rem_in;
             bits = 0;
-            for (j = 6; j >= 0; j = j - 1) begin
+            for (j = 3; j >= 0; j = j - 1) begin
                 doubled = {rem_work, 1'b0};
                 if (doubled >= {1'b0, divisor}) begin
                     rem_work = doubled - {1'b0, divisor};
@@ -268,12 +248,12 @@ module bf16_div_pipeline (
                     rem_work = doubled[7:0];
                 end
             end
-            divide7 = {bits, rem_work};
+            divide4 = {bits, rem_work};
         end
     endfunction
 
-    wire [15:0] partial8 = divide8(rem1, d1);
-    wire [14:0] partial7 = divide7(rem2, d2);
+    wire [11:0] partial_hi = divide4(rem1, d1);
+    wire [11:0] partial_lo = divide4(rem2, d2);
     always @(posedge clk) begin
         meta1 <= {special, special_invalid, special_divzero, special_result, sign, rmode};
         e1 <= exp1;
@@ -284,12 +264,14 @@ module bf16_div_pipeline (
         meta2 <= meta1;
         e2 <= e1;
         d2 <= d1;
-        {q2, rem2} <= partial8;
+        {q2, rem2} <= partial_hi;
 
         meta3 <= meta2;
         e3 <= e2;
-        q3 <= {1'b1, q2, partial7[14:8]};
-        rem3 <= partial7[7:0];
+        // Retain the original quotient alignment; discarded low bits are
+        // represented exactly for rounding by the nonzero remainder.
+        q3 <= {1'b1, q2, partial_lo[11:8], 7'b0};
+        rem3 <= partial_lo[7:0];
     end
 
     // Stage 4: round and pack exactly as in the original reference divider.
